@@ -10,21 +10,35 @@ Parser for the [ktx2](https://github.khronos.org/KTX-Specification/ktxspec.v2.ht
 ### Features
 - [x] Async reading
 - [x] Parsing
-- [x] Validating
+- [x] Optional container validation
 - [x] [Data format description](https://github.khronos.org/KTX-Specification/ktxspec.v2.html#_data_format_descriptor)
 - [x] [Key/value data](https://github.khronos.org/KTX-Specification/ktxspec.v2.html#_keyvalue_data)
 
-### Example
+### Reading and validation
+
+`Reader::new` parses the header and descriptors and checks the ranges needed
+by the accessors. Use it alone for previously checked content. At import time,
+call `Reader::validate` on that same reader before consuming the mip data.
+
 ```rust
-// Crate instance of reader. This validates the header
-let mut reader = ktx2::Reader::new(file).expect("Can't create reader"); // Crate instance of reader.
+let file = std::fs::read("albedo.ktx2").expect("read texture");
+let reader = ktx2::Reader::new(file).expect("parse texture");
+reader.validate().expect("validate KTX2 container");
 
-// Get general texture information.
-let header = reader.header();
-
-// Read iterator over slices of each mipmap level.
-let levels = reader.levels().collect::<Vec<_>>();
+for (mip, level) in reader.levels().enumerate() {
+    println!("mip {} contains {} stored bytes", mip, level.data.len());
+}
 ```
+
+`Header::validate` checks the shape, format, type size, mip count and compression
+scheme of a standalone header. The reader includes these rules plus section
+layout, DFD consistency, level sizes, alignment, metadata and BasisLZ global
+data. It reports the first failure. `ValidationError::Unsupported` means a
+format or extension prevents a conformance decision.
+
+The checks target the [KTX 2.0.4 container](https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html).
+Compressed streams and texel values remain opaque. No codec or external tool
+is required to use the library.
 
 ### Testing
 

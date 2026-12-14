@@ -3,23 +3,35 @@
 //! ## Features
 //! - [x] Async reading
 //! - [x] Parsing
-//! - [x] Validating
+//! - [x] Optional container validation
 //! - [x] [Data format description](https://github.khronos.org/KTX-Specification/ktxspec.v2.html#_data_format_descriptor)
 //! - [x] [Key/value data](https://github.khronos.org/KTX-Specification/ktxspec.v2.html#_keyvalue_data)
 //!
-//! ## Example
-//! ```rust
-//! // Crate instance of reader. This validates the header
-//! # let file = include_bytes!("../data/test_tex.ktx2");
-//! let mut reader = ktx2::Reader::new(file).expect("Can't create reader"); // Crate instance of reader.
+//! ## Reading and validation
 //!
-//! // Get general texture information.
-//! let header = reader.header();
+//! `Reader::new` parses the header and descriptors and checks the ranges needed
+//! by the accessors. Use it alone for previously checked content. At import time,
+//! call `Reader::validate` on that same reader before consuming the mip data.
 //!
-//! // Read iterator over slices of each mipmap level.
-//! let levels = reader.levels().collect::<Vec<_>>();
-//! # let _ = (header, levels);
+//! ```rust,no_run
+//! let file = std::fs::read("albedo.ktx2").expect("read texture");
+//! let reader = ktx2::Reader::new(file).expect("parse texture");
+//! reader.validate().expect("validate KTX2 container");
+//!
+//! for (mip, level) in reader.levels().enumerate() {
+//!     println!("mip {} contains {} stored bytes", mip, level.data.len());
+//! }
 //! ```
+//!
+//! `Header::validate` checks the shape, format, type size, mip count and compression
+//! scheme of a standalone header. The reader includes these rules plus section
+//! layout, DFD consistency, level sizes, alignment, metadata and BasisLZ global
+//! data. It reports the first failure. `ValidationError::Unsupported` means a
+//! format or extension prevents a conformance decision.
+//!
+//! The checks target the [KTX 2.0.4 container](https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html).
+//! Compressed streams and texel values remain opaque. No codec or external tool
+//! is required to use the library.
 //!
 //! ## MSRV
 //!
@@ -36,6 +48,7 @@ pub mod dfd;
 mod enums;
 mod error;
 mod util;
+mod validation;
 
 pub use crate::{
     enums::{ColorModel, ColorPrimaries, Format, SupercompressionScheme, TransferFunction},
@@ -45,10 +58,10 @@ pub use crate::{
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
-/// Parses and validates a KTX2 texture container from an in-memory buffer.
+/// Parses a KTX2 texture container from an in-memory buffer.
 ///
-/// All validation (magic bytes, bounds checks, DFD integrity, level index) is
-/// performed eagerly in [`Reader::new`]. Subsequent accessors are infallible.
+/// [`Reader::new`] checks the structure needed by the accessors. Use
+/// [`Reader::validate`] to check the KTX2 container rules before importing data.
 ///
 /// `Data` can be any type that derefs to `[u8]` — `&[u8]`, `Vec<u8>`,
 /// `Arc<[u8]>`, etc.
@@ -59,10 +72,11 @@ pub struct Reader<Data: AsRef<[u8]>> {
 }
 
 impl<Data: AsRef<[u8]>> Reader<Data> {
-    /// Parse and validate a KTX2 buffer.
+    /// Parse a KTX2 buffer and check the bounds needed for reading it.
     ///
-    /// Validates the header magic, all section bounds, the DFD, and the level
-    /// index. Returns [`ParseError`] on any structural problem.
+    /// Rejects invalid identifiers, truncated tables, malformed descriptor blocks
+    /// and out-of-bounds data. This preserves support for readable legacy files
+    /// with inconsistent metadata. See [`Self::validate`] for conformance checks.
     pub fn new(input: Data) -> Result<Self, ParseError> {
         let header_data = input
             .as_ref()
@@ -72,42 +86,7 @@ impl<Data: AsRef<[u8]>> Reader<Data> {
             .unwrap();
         let header = Header::from_bytes(header_data)?;
 
-        // Check DFD bounds
-        let dfd_start = header
-            .index
-            .dfd_byte_offset
-            .checked_add(4)
-            .ok_or(ParseError::UnexpectedEnd)?;
-        let dfd_end = header
-            .index
-            .dfd_byte_offset
-            .checked_add(header.index.dfd_byte_length)
-            .ok_or(ParseError::UnexpectedEnd)?;
-        if dfd_end < dfd_start || dfd_end as usize >= input.as_ref().len() {
-            return Err(ParseError::UnexpectedEnd);
-        }
-
-        // Check SGD bounds
-        if header
-            .index
-            .sgd_byte_offset
-            .checked_add(header.index.sgd_byte_length)
-            .ok_or(ParseError::UnexpectedEnd)?
-            >= input.as_ref().len() as u64
-        {
-            return Err(ParseError::UnexpectedEnd);
-        }
-
-        // Check KVD bounds
-        if header
-            .index
-            .kvd_byte_offset
-            .checked_add(header.index.kvd_byte_length)
-            .ok_or(ParseError::UnexpectedEnd)? as usize
-            >= input.as_ref().len()
-        {
-            return Err(ParseError::UnexpectedEnd);
-        }
+        header.index.check_bounds(input.as_ref().len())?;
 
         let mut result = Self {
             input,
@@ -117,24 +96,7 @@ impl<Data: AsRef<[u8]>> Reader<Data> {
         };
         result.parse_dfd()?;
 
-        // A truncated index yields fewer complete entries than the header declares.
-        let index = result.level_index();
-        if index.len() != header.level_count.max(1) as usize {
-            return Err(ParseError::UnexpectedEnd);
-        }
-
-        // Check level data bounds
-        for level in index {
-            if level
-                .byte_offset
-                .checked_add(level.byte_length)
-                .ok_or(ParseError::UnexpectedEnd)?
-                > result.input.as_ref().len() as u64
-            {
-                return Err(ParseError::UnexpectedEnd);
-            }
-        }
-
+        result.check_level_bounds()?;
         Ok(result)
     }
 
@@ -310,52 +272,60 @@ impl<'data> KeyValueDataIterator<'data> {
     pub fn new(data: &'data [u8]) -> Self {
         Self { data }
     }
+
+    // Consume an entire framed entry even when its key cannot be decoded.
+    // The public iterator tolerates damaged keys. Validation needs the first error.
+    fn read_entry(&mut self) -> Result<(&'data str, &'data [u8]), &'static str> {
+        let data = core::mem::take(&mut self.data);
+        let mut offset = 0;
+        let length = util::bytes_to_u32(data, &mut offset).map_err(|_| "truncated entry length")? as usize;
+        let bytes = &data[offset..];
+        let entry = bytes.get(..length).ok_or("truncated key or value")?;
+        let padding = (4 - length % 4) % 4;
+        self.data = bytes[length..].get(padding..).unwrap_or_default();
+
+        let end = entry.iter().position(|&c| c == 0).ok_or("missing key terminator")?;
+        let key = core::str::from_utf8(&entry[..end]).map_err(|_| "invalid UTF-8 key")?;
+        Ok((key, &entry[end + 1..]))
+    }
 }
 
 impl<'data> Iterator for KeyValueDataIterator<'data> {
     type Item = (&'data str, &'data [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut offset = 0;
-
-        loop {
-            let length = util::bytes_to_u32(self.data, &mut offset).ok()?;
-
-            let start_offset = offset;
-
-            offset = offset.checked_add(length as usize)?;
-
-            let end_offset = offset;
-
-            // Ensure that we're 4-byte aligned
-            if offset % 4 != 0 {
-                offset += 4 - (offset % 4);
+        while !self.data.is_empty() {
+            if let Ok(entry) = self.read_entry() {
+                return Some(entry);
             }
-
-            let key_and_value = match self.data.get(start_offset..end_offset) {
-                Some(key_and_value) => key_and_value,
-                None => continue,
-            };
-
-            // The key is terminated with a NUL character.
-            let key_end_index = match key_and_value.iter().position(|&c| c == b'\0') {
-                Some(index) => index,
-                None => continue,
-            };
-
-            let key = &key_and_value[..key_end_index];
-            let value = &key_and_value[key_end_index + 1..];
-
-            let key = match core::str::from_utf8(key) {
-                Ok(key) => key,
-                Err(_) => continue,
-            };
-
-            self.data = self.data.get(offset..).unwrap_or_default();
-
-            return Some((key, value));
         }
+        None
     }
+}
+
+/// The first rule violated by a decoded KTX2 header or container.
+///
+/// [`Self::Unsupported`] means that validation could not establish conformance.
+/// It does not imply the input is malformed. Byte offsets are absolute file offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ValidationError {
+    /// Invalid dimensions, format or compression settings.
+    Header(&'static str),
+    /// A section is missing, misplaced or has an inconsistent size.
+    Index(&'static str),
+    /// Invalid descriptor or mismatch with the declared format.
+    Dfd(&'static str),
+    /// A mip level has an inconsistent layout. Level zero is the base level.
+    Level { level: usize, reason: &'static str },
+    /// A key/value entry violates the encoding or standard metadata rules.
+    KeyValue { offset: usize, reason: &'static str },
+    /// Invalid supercompression global data or image descriptor.
+    Supercompression { offset: usize, reason: &'static str },
+    /// Nonzero alignment padding at this file offset.
+    Padding { offset: usize },
+    /// A format, descriptor or extension requires knowledge outside this validator.
+    Unsupported(&'static str),
 }
 
 /// 12-byte file identifier: `«KTX 20»\r\n\x1A\n`. Must appear at offset 0.
@@ -457,13 +427,7 @@ impl Header {
             },
         };
 
-        if header.pixel_width == 0 {
-            return Err(ParseError::ZeroWidth);
-        }
-        if header.face_count == 0 {
-            return Err(ParseError::ZeroFaceCount);
-        }
-
+        header.check_required_fields()?;
         Ok(header)
     }
 

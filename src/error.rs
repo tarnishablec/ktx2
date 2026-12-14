@@ -2,7 +2,27 @@ use core::fmt;
 #[cfg(feature = "std")]
 use std::error::Error;
 
-/// Error, that happened when data doesn't satisfy expected parameters.
+#[cfg(feature = "std")]
+impl Error for crate::ValidationError {}
+
+impl fmt::Display for crate::ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Header(reason) => write!(f, "invalid KTX2 header ({})", reason),
+            Self::Index(reason) => write!(f, "invalid KTX2 index ({})", reason),
+            Self::Dfd(reason) => write!(f, "invalid KTX2 descriptor ({})", reason),
+            Self::Level { level, reason } => write!(f, "invalid mip level {} ({})", level, reason),
+            Self::KeyValue { offset, reason } => write!(f, "invalid metadata at byte {} ({})", offset, reason),
+            Self::Supercompression { offset, reason } => {
+                write!(f, "invalid global data at byte {} ({})", offset, reason)
+            }
+            Self::Padding { offset } => write!(f, "nonzero padding at byte {}", offset),
+            Self::Unsupported(reason) => write!(f, "cannot validate {}", reason),
+        }
+    }
+}
+
+/// A structural error encountered while parsing a KTX2 buffer.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ParseError {

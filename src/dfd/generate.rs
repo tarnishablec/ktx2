@@ -89,7 +89,7 @@ pub enum ChromaSubsamplingSampleOrder {
 /// the UNORM variant must NOT use sRGB transfer (use the SRGB variant instead),
 /// and the SRGB variant MUST use sRGB transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FormatInherentTransferFunction {
+pub(crate) enum FormatInherentTransferFunction {
     /// No sRGB relationship. Transfer function defaults to linear and may be
     /// overridden freely.
     Linear,
@@ -164,7 +164,7 @@ impl std::error::Error for BuildError {}
 
 /// Describes how to build a DFD for a given format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Builder {
+pub(crate) enum Builder {
     /// Standard uncompressed or simple format.
     Standard {
         /// How sample values are interpreted numerically.

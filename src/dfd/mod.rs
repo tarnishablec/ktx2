@@ -16,7 +16,7 @@
 //!
 //! [dfd-spec]: https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.inline.html
 
-mod generate;
+pub(crate) mod generate;
 
 pub use generate::BuildError;
 
